@@ -56,6 +56,7 @@ GESTURE_ICONS = {
     'FIST':          '✊ FIST',
     'OPEN_PALM':     '🖐 OPEN PALM',
     'TWO_HANDS_OPEN': '🙌 TWO HANDS',
+    'WIPE':          '🧹 WIPE',
 }
 
 
@@ -541,10 +542,10 @@ class Renderer:
         cv2.addWeighted(overlay2, 0.7, frame, 0.3, 0, frame)
 
         hints = {
-            'DRAW':    "POINT=Draw | PINCH=Color | FIST=Clear | TWO_FINGERS=Next Mode",
-            'BLOB':    "POINT=Add | PINCH=Dense | PALM=Expand | FIST=Clear",
-            'OBJECT':  "3-FINGERS=Spawn | POINT=Move | PINCH=Scale | FIST=Delete",
-            'CONTROL': "Two Palms=Zoom | Tilt Hand=Orbit | TWO_FINGERS=Next Mode",
+            'DRAW':    "POINT=Draw | PINCH=Color | WIPE=Erase | FIST=Clear",
+            'BLOB':    "POINT=Add | PINCH=Dense | WIPE=Erase | PALM=Expand",
+            'OBJECT':  "3-FINGER=Spawn | PINCH=Grab | WIPE=Erase | FIST=Delete",
+            'CONTROL': "Two Palms=Zoom | Tilt=Orbit | Hover sidebar to switch",
         }
         hint = hints.get(mode, "")
         cv2.putText(frame, hint, (10, h - 10),

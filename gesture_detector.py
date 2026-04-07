@@ -37,6 +37,7 @@ class Gesture:
     FIST          = 'FIST'
     OPEN_PALM     = 'OPEN_PALM'
     TWO_HANDS_OPEN = 'TWO_HANDS_OPEN'
+    WIPE          = 'WIPE'
 
 
 # ---------------------------------------------------------------------------
@@ -93,6 +94,12 @@ class GestureDetector:
         if pinch_dist < self.PINCH_THRESHOLD:
             self.pinch_distance = pinch_dist / self.PINCH_THRESHOLD
             return Gesture.PINCH
+
+        # Wipe check — index, middle, ring, pinky extended and close together
+        max_dist_between_fingers = np.linalg.norm(pts[8, :2] - pts[20, :2])
+        if fingers_up[1] and fingers_up[2] and fingers_up[3] and fingers_up[4]:
+            if max_dist_between_fingers < 0.12:  # Threshold for touching fingers
+                return Gesture.WIPE
 
         # Fist — no fingers up (including thumb)
         if count_up == 0:

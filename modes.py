@@ -1,7 +1,8 @@
 """
 modes.py
 ========
-Implements the four interaction modes and the mode-switching logic.
+Implements the four interaction modes, the mode-switching logic, and
+integrates the screen-space UI system for reliable mode/tool selection.
 
 Modes
 -----
@@ -11,7 +12,8 @@ Modes
 - ControlMode : two-hand 3D camera control (zoom, rotate)
 
 The ``ModeManager`` holds the active mode, handles switching via the
-TWO_FINGERS gesture, and exposes a unified ``update()`` / ``render()`` API.
+sidebar menu dwell buttons, and exposes a unified ``update()`` / ``render()``
+API.
 """
 
 from __future__ import annotations
@@ -23,7 +25,12 @@ import cv2
 
 from hand_tracker import HandTracker
 from gesture_detector import Gesture, GestureDetector
-from ui import Menu3D, Button3D
+from ui import SidebarMenu, ScreenButton, ToolPalette
+
+
+# ======================================================================
+# Helpers
+# ======================================================================
 
 def get_world_pos(pt: np.ndarray) -> np.ndarray:
     return np.array([
@@ -31,6 +38,7 @@ def get_world_pos(pt: np.ndarray) -> np.ndarray:
         -(pt[1] - 0.5) * 4.5,
         -pt[2] * 5.0
     ], dtype=np.float32)
+
 
 def get_hand_positions(tracker, detector):
     hand_positions = {}
@@ -78,6 +86,10 @@ class BaseMode:
         """Called when mode is deactivated."""
         pass
 
+    def get_tool_buttons(self) -> list[ScreenButton]:
+        """Return contextual tool buttons for this mode."""
+        return []
+
 
 # ======================================================================
 # Draw Mode — draws on BOTH the webcam feed (2D) and the 3D scene
@@ -87,18 +99,14 @@ class DrawMode(BaseMode):
     """
     Track index fingertip and draw smooth coloured lines.
 
-    Lines appear immediately on the webcam feed (2D pixel coordinates)
-    AND are projected into the 3D scene.
-
     - POINT gesture activates drawing
-    - FIST clears all drawings
+    - WIPE erases trails near the hand
     - PINCH cycles colour
-    - OPEN_PALM toggles precision mode
+    - FIST clears all drawings
     """
 
     name = "DRAW"
 
-    # Available palette (BGR for OpenCV)
     PALETTE_BGR = [
         (50,  50,  255),   # red
         (50,  255, 100),   # green
@@ -110,57 +118,97 @@ class DrawMode(BaseMode):
         (200, 150, 255),   # pink
     ]
 
-    # Matching RGB float palette for 3D
     PALETTE_GL = [
-        (1.0, 0.2, 0.2),   # red
-        (0.4, 1.0, 0.2),   # green
-        (0.2, 0.7, 1.0),   # blue
-        (1.0, 0.9, 0.0),   # yellow
-        (0.86, 0.31, 1.0),  # magenta
-        (0.2, 1.0, 1.0),   # cyan
-        (1.0, 0.78, 0.39),  # orange
-        (1.0, 0.59, 0.78),  # pink
+        (1.0, 0.2, 0.2),
+        (0.4, 1.0, 0.2),
+        (0.2, 0.7, 1.0),
+        (1.0, 0.9, 0.0),
+        (0.86, 0.31, 1.0),
+        (0.2, 1.0, 1.0),
+        (1.0, 0.78, 0.39),
+        (1.0, 0.59, 0.78),
     ]
 
     def __init__(self):
-        # 2D trails: list of completed trails
-        # Each trail: list of (px_x, px_y, bgr_tuple, gl_x, gl_y, gl_z, gl_r, gl_g, gl_b)
         self.trails_2d: list[list[dict]] = []
         self._current_2d: list[dict] = []
-
         self._drawing = False
         self._color_idx = 0
         self._last_px: tuple | None = None
         self._precision = False
         self._color_cooldown = 0
 
-        self.menu = Menu3D()
-        for i, color in enumerate(self.PALETTE_GL):
-            # Arrange in a column on the left
-            b = Button3D(f"color_{i}", pos=[-3.5, 2.5 - i * 0.6, -2.0], size=0.2, color=color, label=f"Color {i+1}")
-            def make_handler(idx):
-                def handler():
-                    self._color_idx = idx
-                return handler
-            b.on_click = make_handler(i)
-            self.menu.add_button(b)
+    def get_tool_buttons(self) -> list[ScreenButton]:
+        """Color picker + clear buttons."""
+        buttons = []
+        
+        def make_color_handler(idx):
+            def handler():
+                self._color_idx = idx
+            return handler
+
+        # Show 4 color options
+        color_names = ["R", "G", "B", "Y"]
+        for i in range(4):
+            b = ScreenButton(
+                f"color_{i}", color_names[i], color_names[i],
+                color_bgr=self.PALETTE_BGR[i],
+                callback=make_color_handler(i)
+            )
+            if i == self._color_idx:
+                b.is_active = True
+            buttons.append(b)
+
+        # Clear button
+        buttons.append(ScreenButton(
+            "clear_draw", "CLR", "X",
+            color_bgr=(80, 80, 255),
+            callback=self._clear_all
+        ))
+        return buttons
+
+    def _clear_all(self):
+        self.trails_2d.clear()
+        self._current_2d.clear()
+        self._drawing = False
+        self._last_px = None
 
     def update(self, tracker, detector, frame_w, frame_h):
         status = []
         gesture = detector.any_gesture()
-        
         hand_positions = get_hand_positions(tracker, detector)
-        status.extend(self.menu.update(hand_positions, detector))
 
         if self._color_cooldown > 0:
             self._color_cooldown -= 1
 
+        # WIPE → Physical Eraser
+        if gesture == Gesture.WIPE:
+            erased_count = 0
+            for label, h_data in hand_positions.items():
+                if h_data['gesture'] == Gesture.WIPE:
+                    hand_pos = h_data['midpoint']
+                    new_trails = []
+                    for trail in self.trails_2d:
+                        keep_trail = True
+                        for pt in trail:
+                            dist = np.linalg.norm(np.array(pt['gl']) - hand_pos)
+                            if dist < 0.8:
+                                keep_trail = False
+                                break
+                        if keep_trail:
+                            new_trails.append(trail)
+                        else:
+                            erased_count += 1
+                    self.trails_2d = new_trails
+            if erased_count > 0:
+                status.append(f"✘ Wiped {erased_count} trail(s)")
+            else:
+                status.append("✋ Wipe mode — move over drawings")
+            return status
+
         # FIST → clear all
         if gesture == Gesture.FIST:
-            self.trails_2d.clear()
-            self._current_2d.clear()
-            self._drawing = False
-            self._last_px = None
+            self._clear_all()
             status.append("✘ Cleared all drawings")
             return status
 
@@ -171,25 +219,17 @@ class DrawMode(BaseMode):
             status.append(f"● Colour {self._color_idx + 1}/{len(self.PALETTE_BGR)}")
             return status
 
-        # OPEN_PALM → toggle precision
-        if gesture == Gesture.OPEN_PALM:
-            pass  # idle — don't toggle every frame
-
         # POINT → draw
         if gesture == Gesture.POINT:
             tip = tracker.get_landmark('Right', HandTracker.INDEX_TIP)
             if tip is None:
                 tip = tracker.get_landmark('Left', HandTracker.INDEX_TIP)
             if tip is not None:
-                # Pixel coords for 2D drawing
                 px_x = int(tip[0] * frame_w)
                 px_y = int(tip[1] * frame_h)
-
-                # 3D scene coords
                 gl_x = (tip[0] - 0.5) * 6.0
                 gl_y = -(tip[1] - 0.5) * 4.5
                 gl_z = -tip[2] * 5.0
-
                 bgr = self.PALETTE_BGR[self._color_idx]
                 gl_c = self.PALETTE_GL[self._color_idx]
 
@@ -200,11 +240,10 @@ class DrawMode(BaseMode):
                     'gl_c': gl_c,
                 }
 
-                # Interpolate between last point and current to fill gaps
                 if self._last_px is not None:
                     dist = math.hypot(px_x - self._last_px[0],
                                       px_y - self._last_px[1])
-                    if dist > 4:  # more than 4 pixels apart
+                    if dist > 4:
                         steps = max(2, int(dist / 3))
                         for s in range(1, steps):
                             t = s / steps
@@ -223,7 +262,6 @@ class DrawMode(BaseMode):
                 self._drawing = True
                 status.append("✎ Drawing…")
         else:
-            # Finger lifted → finalise trail
             if self._drawing and len(self._current_2d) > 1:
                 self.trails_2d.append(list(self._current_2d))
             self._current_2d.clear()
@@ -233,7 +271,6 @@ class DrawMode(BaseMode):
         return status
 
     def render_3d(self, renderer):
-        """Draw all trails in the 3D scene."""
         all_trails = []
         for trail in self.trails_2d:
             gl_trail = [(p['gl'][0], p['gl'][1], p['gl'][2],
@@ -246,21 +283,13 @@ class DrawMode(BaseMode):
                         for p in self._current_2d]
             all_trails.append(gl_trail)
         renderer.draw_trails(all_trails, width=4.0)
-        self.menu.render_3d(renderer)
 
     def render_overlay(self, frame, tracker):
-        """Draw all trails on the webcam frame (2D)."""
         h, w = frame.shape[:2]
-
-        # Draw completed trails
         for trail in self.trails_2d:
             self._draw_trail_on_frame(frame, trail)
-
-        # Draw current trail
         if self._current_2d:
             self._draw_trail_on_frame(frame, self._current_2d)
-
-        self.menu.render_overlay(frame, None, w, h)
 
         # Colour swatch
         c = self.PALETTE_BGR[self._color_idx]
@@ -269,30 +298,16 @@ class DrawMode(BaseMode):
         cv2.putText(frame, "Color", (w - 58, 112),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.35, (200, 200, 200), 1)
 
-        # Precision indicator
-        if self._precision:
-            cv2.putText(frame, "PRECISION", (w - 80, 130),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 255, 200), 1)
-
     @staticmethod
     def _draw_trail_on_frame(frame, trail):
-        """Draw a polyline trail on the frame with glow effect."""
         if len(trail) < 2:
             return
         bgr = trail[0]['bgr']
-
-        # Build point array
         pts = np.array([p['px'] for p in trail], dtype=np.int32)
-
-        # Glow layer (wider, semi-transparent)
         overlay = frame.copy()
         cv2.polylines(overlay, [pts], False, bgr, 8, cv2.LINE_AA)
         cv2.addWeighted(overlay, 0.3, frame, 0.7, 0, frame)
-
-        # Main line
         cv2.polylines(frame, [pts], False, bgr, 3, cv2.LINE_AA)
-
-        # Bright core
         cv2.polylines(frame, [pts], False,
                       (min(255, bgr[0]+80), min(255, bgr[1]+80), min(255, bgr[2]+80)),
                       1, cv2.LINE_AA)
@@ -306,10 +321,11 @@ class BlobMode(BaseMode):
     """
     Create 3D particle blobs from hand movement.
 
-    - POINT → add particles at fingertip position
-    - PINCH → increase density (more particles per frame)
+    - POINT → add particles at fingertip
+    - WIPE → erase particles physically
+    - PINCH → increase density
     - OPEN_PALM → expand blob outward
-    - FIST → clear blob
+    - FIST → clear all
     """
 
     name = "BLOB"
@@ -320,9 +336,35 @@ class BlobMode(BaseMode):
         self._max_particles = 5000
         self._base_color = (0.3, 0.9, 0.6)
 
+    def get_tool_buttons(self) -> list[ScreenButton]:
+        buttons = []
+        buttons.append(ScreenButton(
+            "blob_clear", "CLR", "X",
+            color_bgr=(80, 80, 255),
+            callback=lambda: setattr(self, 'particles', np.empty((0, 3), dtype=np.float32))
+        ))
+        return buttons
+
     def update(self, tracker, detector, frame_w, frame_h):
         status = []
         gesture = detector.any_gesture()
+        hand_positions = get_hand_positions(tracker, detector)
+
+        # WIPE → Erase particles physically
+        if gesture == Gesture.WIPE:
+            erased_count = 0
+            for label, h_data in hand_positions.items():
+                if h_data['gesture'] == Gesture.WIPE and self.particles.shape[0] > 0:
+                    hand_pos = h_data['midpoint']
+                    dists = np.linalg.norm(self.particles - hand_pos, axis=1)
+                    keep_mask = dists > 1.2
+                    erased_count += int(np.sum(~keep_mask))
+                    self.particles = self.particles[keep_mask]
+            if erased_count > 0:
+                status.append(f"✘ Wiped {erased_count} particles")
+            else:
+                status.append("✋ Wipe mode — move over particles")
+            return status
 
         # FIST → clear
         if gesture == Gesture.FIST:
@@ -368,16 +410,12 @@ class BlobMode(BaseMode):
 
     def render_overlay(self, frame, tracker):
         h, w = frame.shape[:2]
-
-        # Draw particle positions projected to 2D on webcam
         if len(self.particles) > 0:
-            for pt in self.particles[::3]:  # every 3rd for performance
+            for pt in self.particles[::3]:
                 px = int((pt[0] / 6.0 + 0.5) * w)
                 py = int((-pt[1] / 4.5 + 0.5) * h)
                 if 0 <= px < w and 0 <= py < h:
                     cv2.circle(frame, (px, py), 2, (80, 230, 160), -1)
-
-        # Info box
         info = f"Particles: {len(self.particles)} | Density: {self._density}"
         cv2.putText(frame, info, (w - 280, 80),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.42, (80, 230, 160), 1)
@@ -406,52 +444,56 @@ class ObjectMode(BaseMode):
         self._selected_idx: int | None = None
         self._grabbed_obj_idx: int | None = None
         self._grabbing_hand: str | None = None
-        
+
         self._shape_cycle_idx = 0
         self._spawn_cooldown = 0
         self._other_hand_base_pinch: float | None = None
         self._base_scale: float = 1.0
-        
-        self.menu = Menu3D()
-        for i, shape_type in enumerate(self.SHAPE_CYCLE):
-            color = (0.2, 0.8, 1.0)
-            b = Button3D(f"spawn_{shape_type}", pos=[-3.5, 2.0 - i * 1.5, -2.0], size=0.4, color=color, label=f"Spawn {shape_type.capitalize()}")
-            def make_handler(st):
-                def handler():
-                    spawn_pos = np.array([0., 0., 0.])
-                    obj = {
-                        'type': st,
-                        'pos': spawn_pos.tolist(),
-                        'scale': 1.0,
-                        'rotation': [0.0, 0.0, 0.0],
-                        'color': list(self._next_color()),
-                    }
-                    self.scene.append(obj)
-                return handler
-            b.on_click = make_handler(shape_type)
-            self.menu.add_button(b)
+        self._spawn_type = 'cube'  # default spawn type
+
+    def get_tool_buttons(self) -> list[ScreenButton]:
+        buttons = []
+        for shape in self.SHAPE_CYCLE:
+            icon = {"cube": "C", "sphere": "S", "pyramid": "P"}[shape]
+            color = {"cube": (200, 200, 50), "sphere": (50, 150, 255), "pyramid": (220, 80, 220)}[shape]
+            b = ScreenButton(
+                f"spawn_{shape}", shape[:3].upper(), icon,
+                color_bgr=color,
+                callback=lambda s=shape: self._set_spawn_type(s)
+            )
+            if shape == self._spawn_type:
+                b.is_active = True
+            buttons.append(b)
+
+        # Clear all button
+        buttons.append(ScreenButton(
+            "obj_clear", "CLR", "X",
+            color_bgr=(80, 80, 255),
+            callback=lambda: self.scene.clear()
+        ))
+        return buttons
+
+    def _set_spawn_type(self, shape_type: str):
+        self._spawn_type = shape_type
 
     def update(self, tracker, detector, frame_w, frame_h):
         status = []
-        
+
         if self._spawn_cooldown > 0:
             self._spawn_cooldown -= 1
 
         hand_positions = get_hand_positions(tracker, detector)
-        status.extend(self.menu.update(hand_positions, detector))
 
-        # 1. Spawning
+        # 1. Spawning (THREE_FINGERS spawns the selected type)
         if detector.any_gesture() == Gesture.THREE_FINGERS and self._spawn_cooldown <= 0:
             spawn_pos = np.array([0., 0., 0.])
             if 'Right' in hand_positions:
                 spawn_pos = hand_positions['Right']['midpoint']
             elif 'Left' in hand_positions:
                 spawn_pos = hand_positions['Left']['midpoint']
-                
-            shape_type = self.SHAPE_CYCLE[self._shape_cycle_idx % len(self.SHAPE_CYCLE)]
-            self._shape_cycle_idx += 1
+
             obj = {
-                'type': shape_type,
+                'type': self._spawn_type,
                 'pos': spawn_pos.tolist(),
                 'scale': 1.0,
                 'rotation': [0.0, 0.0, 0.0],
@@ -459,34 +501,30 @@ class ObjectMode(BaseMode):
             }
             self.scene.append(obj)
             self._spawn_cooldown = 20
-            status.append(f"✦ Spawned {shape_type}")
+            status.append(f"✦ Spawned {self._spawn_type}")
 
         # 2. Grab Logic
         if self._grabbed_obj_idx is not None:
-            # We are holding something
             if self._grabbed_obj_idx >= len(self.scene):
                 self._grabbed_obj_idx = None
             else:
                 grabbing_hand = self._grabbing_hand
                 if grabbing_hand in hand_positions and hand_positions[grabbing_hand]['gesture'] == Gesture.PINCH:
-                    # Update position
                     obj = self.scene[self._grabbed_obj_idx]
                     target = hand_positions[grabbing_hand]['midpoint']
                     for i in range(3):
-                        obj['pos'][i] += (target[i] - obj['pos'][i]) * 0.4 # Fast follow
-                    
+                        obj['pos'][i] += (target[i] - obj['pos'][i]) * 0.4
+
                     status.append(f"✋ Holding {obj['type']}")
 
                     # Scale using OTHER hand
                     other_hand = 'Left' if grabbing_hand == 'Right' else 'Right'
-                    
-                    # We need to calculate pinch distance of the other hand specifically
                     other_tip = tracker.get_landmark(other_hand, HandTracker.INDEX_TIP)
                     other_thumb = tracker.get_landmark(other_hand, HandTracker.THUMB_TIP)
                     if other_tip is not None and other_thumb is not None:
                         dist = np.linalg.norm(other_tip[:2] - other_thumb[:2])
-                        
-                        if hand_positions[other_hand]['gesture'] == Gesture.PINCH or dist < 0.15:
+                        if (other_hand in hand_positions and
+                            hand_positions[other_hand]['gesture'] == Gesture.PINCH) or dist < 0.15:
                             if self._other_hand_base_pinch is None:
                                 self._other_hand_base_pinch = dist
                                 self._base_scale = obj['scale']
@@ -498,25 +536,25 @@ class ObjectMode(BaseMode):
                             self._other_hand_base_pinch = None
                     else:
                         self._other_hand_base_pinch = None
-                        
-                    # Rotate using grabbed hand angle
+
+                    # Rotate
                     angle_deg = math.degrees(detector.hand_angle)
                     obj['rotation'][1] += (angle_deg - obj['rotation'][1]) * 0.1
 
-                    # Deleting while grabbed
-                    if detector.gesture_for(grabbing_hand) == Gesture.FIST or (other_hand in hand_positions and hand_positions[other_hand]['gesture'] == Gesture.FIST):
-                         removed = self.scene.pop(self._grabbed_obj_idx)
-                         status.append(f"✘ Deleted {removed['type']}")
-                         self._grabbed_obj_idx = None
-                         self._selected_idx = None
-
+                    # Delete while grabbed
+                    if (detector.gesture_for(grabbing_hand) == Gesture.FIST or
+                        (other_hand in hand_positions and
+                         hand_positions[other_hand]['gesture'] == Gesture.FIST)):
+                        removed = self.scene.pop(self._grabbed_obj_idx)
+                        status.append(f"✘ Deleted {removed['type']}")
+                        self._grabbed_obj_idx = None
+                        self._selected_idx = None
                 else:
-                    # Released the pinch
                     self._grabbed_obj_idx = None
                     self._grabbing_hand = None
                     self._other_hand_base_pinch = None
 
-        # 3. Hover / Touch Logic (when not grabbing)
+        # 3. Hover / Touch Logic
         if self._grabbed_obj_idx is None:
             closest_idx = None
             closest_dist = 999.0
@@ -524,37 +562,29 @@ class ObjectMode(BaseMode):
 
             for i, obj in enumerate(self.scene):
                 obj_pos = np.array(obj['pos'])
-                # Radius for collision ~ scale/2
                 rad = obj['scale'] * 0.6
-                
                 for label, h_data in hand_positions.items():
                     dist = np.linalg.norm(h_data['midpoint'] - obj_pos)
                     if dist < rad and dist < closest_dist:
                         closest_dist = dist
                         closest_idx = i
                         hover_hand = label
-            
+
             self._selected_idx = closest_idx
 
             if self._selected_idx is not None:
-                # We are hovering an object
                 status.append("🖐 Touch detected")
-                
-                # Check for grab
                 if hover_hand and hand_positions[hover_hand]['gesture'] == Gesture.PINCH:
                     self._grabbed_obj_idx = self._selected_idx
                     self._grabbing_hand = hover_hand
                     status.append("Grabbed!")
-                
-                # Check for deletion
                 if hover_hand and hand_positions[hover_hand]['gesture'] == Gesture.FIST:
-                     removed = self.scene.pop(self._selected_idx)
-                     status.append(f"✘ Deleted {removed['type']}")
-                     self._selected_idx = None
+                    removed = self.scene.pop(self._selected_idx)
+                    status.append(f"✘ Deleted {removed['type']}")
+                    self._selected_idx = None
 
-        # Keep scene tidy status
         if not status:
-            status.append(f"Objects: {len(self.scene)}")
+            status.append(f"Objects: {len(self.scene)} | Type: {self._spawn_type}")
         return status
 
     def render_3d(self, renderer):
@@ -562,11 +592,9 @@ class ObjectMode(BaseMode):
             renderer.draw_scene_object(obj)
             if i == self._selected_idx or i == self._grabbed_obj_idx:
                 renderer.draw_selection_highlight(obj)
-        self.menu.render_3d(renderer)
 
     def render_overlay(self, frame, tracker):
         h, w = frame.shape[:2]
-
         for i, obj in enumerate(self.scene):
             px = int((obj['pos'][0] / 6.0 + 0.5) * w)
             py = int((-obj['pos'][1] / 4.5 + 0.5) * h)
@@ -576,8 +604,6 @@ class ObjectMode(BaseMode):
             cv2.circle(frame, (px, py), r, c, 2)
             label = obj['type'][0].upper()
             cv2.putText(frame, label, (px - 5, py + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.45, c, 1)
-
-        self.menu.render_overlay(frame, None, w, h)
 
         idx = self._grabbed_obj_idx if self._grabbed_obj_idx is not None else self._selected_idx
         if idx is not None and idx < len(self.scene):
@@ -602,20 +628,21 @@ from OpenGL.GL import (glPushAttrib, glPopAttrib, glDisable, glPolygonMode,
 
 
 # ======================================================================
-# Control Mode
+# Control Mode (Smoothed)
 # ======================================================================
 
 class ControlMode(BaseMode):
-    """Two-hand 3D camera control."""
+    """Two-hand 3D camera control with heavy smoothing."""
 
     name = "CONTROL"
 
     def __init__(self):
         self._prev_dist: float | None = None
+        self._smooth_zoom: float = 0.0
+        self._smooth_rot: float = 0.0
 
     def update(self, tracker, detector, frame_w, frame_h):
         status = []
-
         if detector.combined_gesture == Gesture.TWO_HANDS_OPEN:
             status.append("🙌 Two-hand control active")
             dist = detector.two_hand_distance
@@ -633,7 +660,7 @@ class ControlMode(BaseMode):
             if self._prev_dist is not None:
                 dist = detector.two_hand_distance
                 delta = dist - self._prev_dist
-                camera.zoom(-delta * 10.0)
+                self._smooth_zoom += -delta * 8.0
                 self._prev_dist = dist
             else:
                 self._prev_dist = detector.two_hand_distance
@@ -641,7 +668,14 @@ class ControlMode(BaseMode):
             self._prev_dist = None
 
         angle_deg = math.degrees(detector.hand_angle)
-        camera.rotate(angle_deg * 0.015, 0)
+        self._smooth_rot += angle_deg * 0.01
+
+        # Apply with heavy dampening
+        camera.zoom(self._smooth_zoom * 0.08)
+        camera.rotate(self._smooth_rot * 0.08, 0)
+
+        self._smooth_zoom *= 0.85
+        self._smooth_rot *= 0.85
 
     def render_overlay(self, frame, tracker):
         h, w = frame.shape[:2]
@@ -658,10 +692,25 @@ class ControlMode(BaseMode):
 
 class ModeManager:
     """
-    Holds all modes and manages switching via TWO_FINGERS gesture.
+    Holds all modes. Uses a 2D Sidebar Menu for mode switching.
+    The user hovers their index finger over a button for 0.6s to switch.
     """
 
     MODE_ORDER = ['DRAW', 'BLOB', 'OBJECT', 'CONTROL']
+
+    MODE_ICONS = {
+        'DRAW':    'D',
+        'BLOB':    'B',
+        'OBJECT':  'O',
+        'CONTROL': 'C',
+    }
+
+    MODE_COLORS_BGR = {
+        'DRAW':    (50, 200, 100),
+        'BLOB':    (80, 230, 160),
+        'OBJECT':  (0, 200, 255),
+        'CONTROL': (255, 180, 50),
+    }
 
     def __init__(self):
         self.modes: dict[str, BaseMode] = {
@@ -671,8 +720,37 @@ class ModeManager:
             'CONTROL': ControlMode(),
         }
         self._active_key = 'DRAW'
-        self._switch_cooldown = 0
-        self.SWITCH_COOLDOWN_FRAMES = 25
+
+        # --- Build Sidebar Menu ---
+        self.sidebar = SidebarMenu()
+        for key in self.MODE_ORDER:
+            btn = ScreenButton(
+                id=f"mode_{key}",
+                label=key,
+                icon=self.MODE_ICONS[key],
+                color_bgr=self.MODE_COLORS_BGR[key],
+                callback=self._make_switch_handler(key)
+            )
+            self.sidebar.add_button(btn)
+        self.sidebar.set_active(f"mode_{self._active_key}")
+
+        # --- Tool Palette ---
+        self.tool_palette = ToolPalette()
+        self._refresh_tools()
+
+    def _make_switch_handler(self, key: str):
+        def handler():
+            if self._active_key != key:
+                self.active.on_exit()
+                self._active_key = key
+                self.active.on_enter()
+                self.sidebar.set_active(f"mode_{key}")
+                self._refresh_tools()
+        return handler
+
+    def _refresh_tools(self):
+        """Refresh contextual tool palette for the current mode."""
+        self.tool_palette.set_buttons(self.active.get_tool_buttons())
 
     @property
     def active(self) -> BaseMode:
@@ -687,27 +765,45 @@ class ModeManager:
         self.active.on_exit()
         self._active_key = self.MODE_ORDER[(idx + 1) % len(self.MODE_ORDER)]
         self.active.on_enter()
-        self._switch_cooldown = self.SWITCH_COOLDOWN_FRAMES
+        self.sidebar.set_active(f"mode_{self._active_key}")
+        self._refresh_tools()
 
     def update(self, tracker: HandTracker, detector: GestureDetector,
                frame_w: int, frame_h: int) -> list[str]:
-        if self._switch_cooldown > 0:
-            self._switch_cooldown -= 1
+        # Get index fingertip position in screen space
+        finger_x, finger_y = None, None
+        tip = tracker.get_landmark('Right', HandTracker.INDEX_TIP)
+        if tip is None:
+            tip = tracker.get_landmark('Left', HandTracker.INDEX_TIP)
+        if tip is not None:
+            finger_x = int(tip[0] * frame_w)
+            finger_y = int(tip[1] * frame_h)
 
-        # TWO_FINGERS → switch mode (except in Object mode where it cycles selection)
-        if (detector.any_gesture() == Gesture.TWO_FINGERS and
-                self._switch_cooldown <= 0 and
-                self._active_key != 'OBJECT'):
-            self.switch_next()
-            return [f"► Switched to {self._active_key}"]
+        # Layout menus
+        self.sidebar.layout(frame_h)
+        self.tool_palette.layout(frame_w)
 
-        return self.active.update(tracker, detector, frame_w, frame_h)
+        # Update sidebar (mode switching)
+        menu_status = self.sidebar.update(finger_x, finger_y)
+
+        # Update tool palette (contextual tools)
+        self._refresh_tools()
+        self.tool_palette.layout(frame_w)
+        tool_status = self.tool_palette.update(finger_x, finger_y)
+
+        # Update active mode
+        mode_status = self.active.update(tracker, detector, frame_w, frame_h)
+
+        return menu_status + tool_status + mode_status
 
     def render_3d(self, renderer):
         self.active.render_3d(renderer)
 
     def render_overlay(self, frame, tracker):
         self.active.render_overlay(frame, tracker)
+        # Draw sidebar and tool palette on top
+        self.sidebar.draw(frame)
+        self.tool_palette.draw(frame)
 
     # ------------------------------------------------------------------
     # Save / Load
@@ -716,7 +812,6 @@ class ModeManager:
     def save_state(self, path: str = 'scene_state.json'):
         data = {}
         draw_mode: DrawMode = self.modes['DRAW']
-        # Convert trail dicts to serialisable format
         serialised_trails = []
         for trail in draw_mode.trails_2d:
             serialised_trails.append([{
